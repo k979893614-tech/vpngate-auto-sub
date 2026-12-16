@@ -1,0 +1,191 @@
+name: Build JP AI Studio Sub
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 每 2 小时自动拉取并实测筛选日本家宽 TCP 节点
+    - cron: "17 */2 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  build-sub:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+
+      - name: Build Japan residential TCP candidates
+        run: |
+          mkdir -p sub
+          python3 scripts/build_clash.py --country JP --tcp-only --top-n 12 --out sub/jp-aistudio.yaml
+
+      - name: Live-probe OpenVPN tunnels with Mihomo and emit FlClash provider
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - << 'PY'
+          import gzip
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import time
+          import urllib.parse
+          import urllib.request
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          import yaml
+
+          sub_path = Path("sub/jp-aistudio.yaml")
+          provider_path = Path("sub/jp-provider.yaml")
+          raw = sub_path.read_text(encoding="utf-8")
+          parsed = yaml.safe_load(raw)
+          proxies = parsed.get("proxies") if isinstance(parsed, dict) else None
+          if not proxies:
+              raise SystemExit("No valid proxies generated; aborting overwrite.")
+
+          selected_proxies = list(proxies)
+
+          # 尝试使用最新 Mihomo 内核对候选日本家宽做真实 OpenVPN TCP 握手测活
+          try:
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest",
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}" if os.environ.get("GH_TOKEN") else "",
+                      "User-Agent": "vpngate-jp-aistudio-builder",
+                  },
+              )
+              if not os.environ.get("GH_TOKEN"):
+                  req.remove_header("Authorization")
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  rel = json.loads(resp.read().decode("utf-8"))
+
+              asset_url = None
+              for asset in rel.get("assets", []):
+                  name = asset.get("name", "")
+                  if "mihomo-linux-amd64-compatible-" in name and name.endswith(".gz"):
+                      asset_url = asset.get("browser_download_url")
+                      break
+              if not asset_url:
+                  for asset in rel.get("assets", []):
+                      name = asset.get("name", "")
+                      if re.match(r"^mihomo-linux-amd64-v[\d.]+\.gz$", name):
+                          asset_url = asset.get("browser_download_url")
+                          break
+
+              if asset_url:
+                  work = Path("/tmp/mihomo_probe")
+                  work.mkdir(parents=True, exist_ok=True)
+                  bin_path = work / "mihomo"
+                  with urllib.request.urlopen(asset_url, timeout=30) as dl, open(bin_path, "wb") as out_f:
+                      shutil.copyfileobj(gzip.GzipFile(fileobj=dl), out_f)
+                  bin_path.chmod(0o755)
+
+                  probe_cfg = {
+                      "mixed-port": 17890,
+                      "external-controller": "127.0.0.1:19090",
+                      "mode": "direct",
+                      "log-level": "warning",
+                      "proxies": proxies,
+                  }
+                  cfg_file = work / "config.yaml"
+                  cfg_file.write_text(
+                      yaml.safe_dump(probe_cfg, allow_unicode=True, sort_keys=False, width=4096),
+                      encoding="utf-8",
+                  )
+                  proc = subprocess.Popen([str(bin_path), "-d", str(work), "-f", str(cfg_file)])
+                  try:
+                      time.sleep(2.5)
+                      def check_one(idx_proxy):
+                          idx, p = idx_proxy
+                          pname = urllib.parse.quote(str(p["name"]), safe="")
+                          u = f"http://127.0.0.1:19090/proxies/{pname}/delay?url=https://www.gstatic.com/generate_204&timeout=12000"
+                          try:
+                              with urllib.request.urlopen(u, timeout=14) as r:
+                                  data = json.loads(r.read().decode("utf-8"))
+                                  d = int(data.get("delay", 0))
+                                  if d > 0:
+                                      return (idx, d, p)
+                          except Exception:
+                              pass
+                          return (idx, None, p)
+
+                      with ThreadPoolExecutor(max_workers=6) as pool:
+                          results = list(pool.map(check_one, enumerate(proxies)))
+
+                      alive = [item for item in results if item[1] is not None]
+                      dead = [item for item in results if item[1] is None]
+                      print(f"Live OpenVPN probe: {len(alive)}/{len(proxies)} nodes passed handshake.")
+                      if len(alive) >= 2:
+                          # 保持原 Tier-0 家宽纯净度优先序，真测活通过的排在最前
+                          alive.sort(key=lambda x: x[0])
+                          if len(alive) >= 3:
+                              selected_proxies = [x[2] for x in alive]
+                          else:
+                              selected_proxies = [x[2] for x in alive] + [x[2] for x in dead[:3]]
+                  finally:
+                      proc.terminate()
+                      try:
+                          proc.wait(timeout=3)
+                      except Exception:
+                          proc.kill()
+          except Exception as exc:
+              print(f"Live probe skipped, falling back to Tier-0 list: {exc}")
+
+          # 1. 输出专供国内 FlClash 链式前置使用的纯净节点池 sub/jp-provider.yaml（不含任何私人密钥）
+          provider_yaml = yaml.safe_dump(
+              {"proxies": selected_proxies},
+              allow_unicode=True,
+              sort_keys=False,
+              width=4096,
+          )
+          assert yaml.safe_load(provider_yaml).get("proxies")
+          provider_path.write_text(provider_yaml, encoding="utf-8")
+
+          # 2. 同步优化完整独立订阅 sub/jp-aistudio.yaml（供海外直连备用）
+          header_additions = []
+          for k, v in [("keep-alive-interval", "15"), ("disable-keep-alive", "false"), ("tcp-concurrent", "true")]:
+              if k not in parsed:
+                  header_additions.append(f"{k}: {v}")
+          if header_additions:
+              raw = "\n".join(header_additions) + "\n" + raw
+          raw = re.sub(r"(^\s*type:\s*)url-test(\s*$)", r"\1fallback\2", raw, flags=re.MULTILINE)
+          raw = re.sub(r"^\s*tolerance:\s*\d+\s*\n", "", raw, flags=re.MULTILINE)
+          raw = re.sub(r"(^\s*interval:\s*)300(\s*$)", r"\g<1>600\2", raw, flags=re.MULTILINE)
+          quic_rules = (
+              "rules:\n"
+              "  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,google.com)),REJECT\n"
+              "  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,googleapis.com)),REJECT\n"
+              "  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,gstatic.com)),REJECT\n"
+          )
+          if "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,google.com)),REJECT" not in raw:
+              raw = re.sub(r"^rules:\s*\n", quic_rules, raw, count=1, flags=re.MULTILINE)
+          assert yaml.safe_load(raw).get("proxies")
+          sub_path.write_text(raw, encoding="utf-8")
+          print(f"Wrote {len(selected_proxies)} nodes to sub/jp-provider.yaml.")
+          PY
+
+      - name: Commit and push updated subscriptions
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add sub/jp-provider.yaml sub/jp-aistudio.yaml
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "chore(sub): refresh live JP residential nodes for AI Studio"
+            git push
+          fi
